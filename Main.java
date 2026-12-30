@@ -13,22 +13,30 @@ public class Main extends Activity {
   public void onCreate(Bundle b) {
     super.onCreate(b);
     prefs = getSharedPreferences("mz", 0); fr = Locale.getDefault().getLanguage().equals("fr");
-    home(); load();
+    frame(); home(); load();
   }
   public void onBackPressed() { if (screen.equals("home")) finish(); else home(); }
 
-  // Screen with a top menu and a scrolling body.
-  void screen(String name) {
-    screen = name;
+  ScrollView scroll; TextView status; Button[] tabs;
+  void frame() {
     LinearLayout root = column(), bar = new LinearLayout(this);
-    root.setOnApplyWindowInsetsListener((v, i) -> { v.setPadding(0, i.getSystemWindowInsetTop(), 0, i.getSystemWindowInsetBottom()); return i; });
-    bar.addView(button(t("الرئيسية", "Accueil"), v -> home()), weight());
-    bar.addView(button(t("أضف", "Vendre"), v -> { if (cookie().isEmpty()) account(); else sell(); }), weight());
-    bar.addView(button(t("المفضلة", "Favoris"), v -> favorites()), weight());
-    bar.addView(button(t("حسابي", "Compte"), v -> account()), weight());
+    root.setFitsSystemWindows(true);
+    tabs = new Button[] { button(t("الرئيسية", "Accueil"), v -> { query = ""; home(); load(); }),
+      button(t("أضف", "Vendre"), v -> { if (cookie().isEmpty()) { account(); toast(t("سجّل الدخول للنشر", "Connectez-vous pour vendre")); } else sell(); }),
+      button(t("المفضلة", "Favoris"), v -> favorites()), button(t("حسابي", "Compte"), v -> account()) };
+    for (Button tab : tabs) bar.addView(tab, weight());
+    status = new TextView(this); status.setPadding(24, 4, 24, 4);
     page = column(); page.setPadding(24, 12, 24, 48);
-    ScrollView scroll = new ScrollView(this); scroll.addView(page);
-    root.addView(bar); root.addView(scroll); setContentView(root);
+    scroll = new ScrollView(this); scroll.addView(page);
+    root.addView(bar); root.addView(status); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+    setContentView(root);
+  }
+  // Each screen only replaces the body and marks its tab.
+  void screen(String name) {
+    screen = name; page.removeAllViews(); scroll.scrollTo(0, 0);
+    int active = name.equals("sell") ? 1 : name.equals("fav") ? 2 : name.equals("account") ? 3 : 0;
+    for (int i = 0; i < tabs.length; i++) tabs[i].setTypeface(null, i == active ? Typeface.BOLD : Typeface.NORMAL);
+    for (int i = 0; i < tabs.length; i++) tabs[i].setAlpha(i == active ? 1f : 0.6f);
   }
   LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
   LinearLayout.LayoutParams weight() { return new LinearLayout.LayoutParams(0, -2, 1); }
@@ -40,7 +48,9 @@ public class Main extends Activity {
   String cookie() { return prefs.getString("cookie", ""); }
 
   interface Done { void run(String body) throws Exception; }
+  String problem = "";
   void call(String path, JSONObject body, Done done, Runnable failed) {
+    status.setText(t("جارٍ الاتصال بالخادم… (قد يستغرق دقيقة)", "Connexion au serveur… (jusqu’à une minute)"));
     new Thread(() -> {
       try {
         HttpURLConnection c = (HttpURLConnection) new URL(SITE + "/api/" + path).openConnection();
@@ -49,17 +59,20 @@ public class Main extends Activity {
           c.setDoOutput(true); c.setRequestProperty("Content-Type", "application/json");
           c.getOutputStream().write(body.toString().getBytes("UTF-8"));
         }
-        if (c.getResponseCode() >= 300) throw new IOException("" + c.getResponseCode());
+        if (c.getResponseCode() >= 300) throw new IOException("HTTP " + c.getResponseCode());
         String set = c.getHeaderField("Set-Cookie");
         if (set != null) prefs.edit().putString("cookie", set.split(";")[0]).apply();
         ByteArrayOutputStream out = new ByteArrayOutputStream(); InputStream in = c.getInputStream();
         byte[] buf = new byte[8192]; for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
         String result = out.toString("UTF-8");
-        runOnUiThread(() -> { try { done.run(result); } catch (Exception e) { failed.run(); } });
-      } catch (Exception e) { runOnUiThread(failed); }
+        runOnUiThread(() -> { status.setText(""); try { done.run(result); } catch (Exception e) { problem = e.getClass().getSimpleName(); failed.run(); } });
+      } catch (Exception e) { problem = e.getMessage() != null && e.getMessage().startsWith("HTTP") ? e.getMessage() : e.getClass().getSimpleName(); runOnUiThread(() -> { status.setText(""); failed.run(); }); }
     }).start();
   }
-  Runnable error() { return () -> toast(t("تعذرت العملية", "Échec de l’opération")); }
+  Runnable error() { return () -> toast(problem.equals("HTTP 400") ? t("تحقق من كل الحقول وأضف صورة", "Vérifiez tous les champs et ajoutez une photo")
+    : problem.equals("HTTP 401") ? t("البريد أو كلمة السر غير صحيحة", "E-mail ou mot de passe incorrect")
+    : problem.equals("HTTP 409") ? t("البريد مسجل من قبل", "E-mail déjà inscrit")
+    : t("تعذرت العملية: ", "Échec : ") + problem); }
   void load() {
     call("listings", null, r -> {
       items = new JSONArray(r); write("cache", r);
@@ -80,10 +93,12 @@ public class Main extends Activity {
     EditText q = input(t("ابحث عن منتج أو مدينة", "Chercher un produit ou une ville"), 1); q.setText(query);
     action(t("بحث / تحديث", "Chercher / actualiser"), v -> { query = q.getText().toString(); home(); load(); });
     action(t("كيف يعمل الشراء؟", "Comment acheter ?"), v -> about());
+    int found = 0;
     for (int i = 0; i < items.length(); i++) {
       JSONObject l = items.optJSONObject(i);
-      if (l.optString("status").equals("active") && (l.optString("title") + " " + l.optString("city")).toLowerCase().contains(query.toLowerCase())) card(l);
+      if (l.optString("status").equals("active") && (l.optString("title") + " " + l.optString("city")).toLowerCase().contains(query.toLowerCase())) { card(l); found++; }
     }
+    if (found == 0) text(t("لا توجد إعلانات", "Aucune annonce"), 16);
   }
   void about() {
     screen("about");
@@ -103,6 +118,7 @@ public class Main extends Activity {
   Set<String> saved() { return new HashSet<>(prefs.getStringSet("fav", new HashSet<>())); }
   void favorites() {
     screen("fav");
+    text(saved().isEmpty() ? t("لا توجد مفضلة بعد. افتح إعلانًا واحفظه.", "Aucun favori. Ouvrez une annonce et ajoutez-la.") : t("مفضلتك", "Vos favoris"), 18);
     for (int i = 0; i < items.length(); i++) if (saved().contains("" + items.optJSONObject(i).optInt("id"))) card(items.optJSONObject(i));
   }
   void open(String action, String uri) {
@@ -132,6 +148,7 @@ public class Main extends Activity {
   }
   void account() {
     screen("account");
+    text(t("حسابي", "Mon compte"), 20);
     if (!cookie().isEmpty()) {
       text(t("أنت مسجل الدخول", "Vous êtes connecté"), 18);
       action(t("خروج", "Déconnexion"), v -> { prefs.edit().remove("cookie").apply(); account(); load(); });
@@ -150,6 +167,7 @@ public class Main extends Activity {
   }
   void sell() {
     screen("sell");
+    text(t("إعلان جديد", "Nouvelle annonce"), 20);
     EditText title = input(t("العنوان", "Titre"), 1), price = input(t("السعر (دج)", "Prix (DA)"), 2), wilaya = input(t("رقم الولاية 1-69", "N° de wilaya 1-69"), 2),
       city = input(t("المدينة", "Ville"), 1), phone = input(t("الهاتف", "Téléphone"), 3), about = input(t("الوصف والحالة", "Description et état"), 131073);
     TextView count = text("", 14);
